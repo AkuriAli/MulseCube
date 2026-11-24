@@ -8,8 +8,12 @@ class SensorProfile:
 
     def __init__(self, model, protocol, is_analog, identifier_type, identifier,
                  read_fn, measurements, resolve_address_fn=None, release_fn=None,
-                 works_without_pin=False):
+                 works_without_pin=False, status_fn=None):
         self.model = model
+        # Optional: status_fn(device_address) returns a plain-words problem ("not calibrated",
+        # "no data from the ESP32") or None. The program shows a lasting problem on the dashboard,
+        # so a sensor that has nothing to show doesn't just sit there silent.
+        self.status_fn = status_fn
         self.protocol = protocol
         self.is_analog = is_analog          # which Sensor constructor this model uses
         self.identifier_type = identifier_type  # "family_code" | "i2c_address" | "manual_gpio"

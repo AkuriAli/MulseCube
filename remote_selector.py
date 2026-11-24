@@ -36,7 +36,7 @@ def _cancel_selection(request_id):
         pass
 
 
-def request_selection(request_id, prompt, options, cancel_event=None):
+def request_selection(request_id, prompt, options, cancel_event=None, kind="choice"):
     """
     Registers a question with the HMI dashboard and blocks until someone
     answers it there. Returns the chosen option string, or None if the HMI
@@ -49,6 +49,7 @@ def request_selection(request_id, prompt, options, cancel_event=None):
             "request_id": request_id,
             "prompt": prompt,
             "options": options,
+            "kind": kind,        # "choice" = buttons; "search" = a box to type in, with matching options below
         }, timeout=5)
     except requests.exceptions.RequestException as e:
         print(f"  Could not reach HMI to request selection: {e}")
@@ -93,3 +94,14 @@ def poll_manual_add_request():
         return bool(response.json().get("requested"))
     except (requests.exceptions.RequestException, ValueError):
         return False
+
+
+def reset_dashboard():
+    """
+    Called when the sensor program starts: the dashboard forgets sensors and questions left
+    over from an earlier run, so nothing stale (greyed-out panels, unanswerable popups) lingers.
+    """
+    try:
+        requests.post(f"{HMI_BASE_URL}/api/live/reset", timeout=5)
+    except requests.exceptions.RequestException:
+        pass

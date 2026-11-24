@@ -2,7 +2,7 @@ import signal
 import sys
 
 from data_publisher import DataPublisher
-from remote_selector import wait_for_hmi
+from remote_selector import wait_for_hmi, reset_dashboard
 from sensor_monitor import SensorMonitor
 from drivers import dht_driver
 import onewire_bus
@@ -12,6 +12,7 @@ WEBAPP_URL = "http://localhost:5000/api/sensor-data"
 
 def main():
     wait_for_hmi()
+    reset_dashboard()
 
     # Start from a clean slate: remove any DHT overlays left over from a
     # previous run, which would otherwise keep the kernel holding those pins.

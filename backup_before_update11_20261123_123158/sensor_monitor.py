@@ -1,73 +1,3 @@
-#!/bin/bash
-# MulseCube update 9: presence pins (port detection).
-#   * Each port gets its own presence pin. The plug joins the presence wire to ground, so
-#     the program knows exactly when a port is plugged in or unplugged - including the MQ-8.
-#   * I2C sensors are matched to their port automatically; a DS18B20 is found on the port's
-#     data wire; anything else asks "which sensor is it?" (naming the port).
-#   * An MQ-8 reads the ESP32 channel of whichever port it is in.
-#   * Your wiring goes in ports_config.py. It is OFF until you set USE_PRESENCE_PINS = True,
-#     so nothing changes until your ports are wired. Your edits to it are never overwritten.
-#   * Your MQ-8 calibration is kept: that driver is patched in place, not replaced.
-#
-# Run this from inside your MulseCube folder:   bash apply_update_9.sh
-
-set -e
-
-PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$PROJECT_DIR"
-
-for item in main.py sensor_monitor.py hmi_server.py drivers profiles drivers/mq8_esp32_driver.py; do
-  if [ ! -e "$item" ]; then
-    echo "Can't find '$item' here ($PROJECT_DIR)."
-    echo "Put this script inside your MulseCube folder and run it from there."
-    exit 1
-  fi
-done
-
-OWNER="$(stat -c %U "$PROJECT_DIR")"
-STAMP="$(date +%Y%m%d_%H%M%S)"
-BACKUP_DIR="backup_before_update9_$STAMP"
-
-FILES=(
-  "sensor_monitor.py"
-  "ports.py"
-  "drivers/digital_output_driver.py"
-  "profiles/mq8_profile.py"
-)
-# files we may touch besides the ones above (backed up if they exist; removed again on rollback if we created them)
-EXTRA=("ports_config.py" "drivers/mq8_esp32_driver.py")
-
-echo "Backing up your current files to $BACKUP_DIR/ ..."
-for f in "${FILES[@]}" "${EXTRA[@]}"; do
-  if [ -f "$f" ]; then
-    mkdir -p "$BACKUP_DIR/$(dirname "$f")"
-    cp -p "$f" "$BACKUP_DIR/$f"
-  fi
-done
-
-fix_owner() { if [ "$EUID" -eq 0 ]; then chown "$OWNER":"$OWNER" "$1"; fi; }
-
-write_file() {
-  mkdir -p "$(dirname "$1")"
-  cat > "$1"
-  fix_owner "$1"
-}
-
-restore_backup() {
-  echo
-  echo "Restoring your original files from $BACKUP_DIR/ ..."
-  for f in "${FILES[@]}" "${EXTRA[@]}"; do
-    if [ -f "$BACKUP_DIR/$f" ]; then
-      cp -p "$BACKUP_DIR/$f" "$f"
-    else
-      rm -f "$f"          # a file this update created that didn't exist before
-    fi
-  done
-  echo "Done - nothing was changed."
-}
-
-echo "Writing new files ..."
-write_file "sensor_monitor.py" << '__MULSECUBE_EOF__'
 import itertools
 import onewire_bus
 import ports as port_settings
@@ -125,6 +55,7 @@ class SensorMonitor:
     PLUG_CONFIRM_READS = 2          # presence readings in a row before a plug / unplug is believed
     I2C_GRACE_SECONDS = 4           # after a plug-in, how long to wait for an I2C sensor to answer
     I2C_MATCH_SECONDS = 8           # an I2C sensor that appeared this close to a plug-in belongs to it
+    STATUS_CHECKS = 3               # cycles a sensor's reported problem must last before it is shown
     BUS_EMPTY_CHECKS = 3            # cycles with no sensor left on a 1-Wire bus before it is removed
     READ_TIMEOUT = 5                # seconds a single sensor read may take before we move on
 
@@ -150,6 +81,8 @@ class SensorMonitor:
         self.manual_thread = None
         self._last_gpio_scan = 0.0
         self._added_at = {}                 # sensor key -> when it was connected
+        self.status_counts = {}             # sensor key -> cycles its status_fn has reported a problem
+        self.status_shown = {}              # sensor key -> the problem currently on the dashboard
         self._last_port_scan = 0.0
         self.use_presence, port_list = port_settings.load()
         self.ports = [dict(p, state="empty", plugged_reads=0, unplugged_reads=0, since=0.0, owner=None)
@@ -180,6 +113,37 @@ class SensorMonitor:
             return f"I2C {hex(where)}"
         return str(where)            # 1-Wire serial number, or the model name for a manual sensor
 
+    def _check_status(self, key, sensor):
+        """
+        Some sensors can explain a problem that would otherwise be silent (an MQ-8 with no ESP32
+        data, or not yet calibrated). If it lasts a few cycles, say so on the dashboard - once.
+        """
+        status_fn = getattr(sensor.profile, "status_fn", None)
+        if status_fn is None:
+            return
+        try:
+            problem = status_fn(sensor.device_address)
+        except Exception:
+            problem = None
+        if not problem:
+            self.status_counts.pop(key, None)
+            self._withdraw_status(key)
+            return
+        count = self.status_counts.get(key, 0) + 1
+        self.status_counts[key] = count
+        if count >= self.STATUS_CHECKS and self.status_shown.get(key) != problem:
+            self._withdraw_status(key)
+            text = f"{self._describe(key)}: {problem}"
+            print(f"  {text}")
+            self._show_notice(("status", key), f"notice-status-{next(self._notice_ids)}", text)
+            self.status_shown[key] = problem
+
+    def _withdraw_status(self, key):
+        notice = self.notices.pop(("status", key), None)
+        if notice is not None:
+            notice.set()
+        self.status_shown.pop(key, None)
+
     def _owned_pins(self):
         return ({where for (kind, where) in self.sensors if kind == "gpio"}
                 | onewire_bus.owned_pins() | self.probing)
@@ -204,6 +168,8 @@ class SensorMonitor:
         self.ever_read.discard(key)
         self._readers.pop(key, None)
         self._added_at.pop(key, None)
+        self.status_counts.pop(key, None)
+        self._withdraw_status(key)
         if sensor is None:
             return
 
@@ -602,6 +568,7 @@ class SensorMonitor:
     def _read_and_publish(self):
         for key, sensor in list(self.sensors.items()):
             readings, problem = self._read_isolated(key, sensor)
+            self._check_status(key, sensor)
 
             if not readings:
                 print(f"  {sensor.profile.model}: values not available"
@@ -672,257 +639,3 @@ class SensorMonitor:
         onewire_bus.release_all()
         self.probing.clear()
         digital_output_driver.release_presence_pins()
-__MULSECUBE_EOF__
-write_file "ports.py" << '__MULSECUBE_EOF__'
-"""Reads and checks the port table in ports_config.py."""
-
-# GPIO0/1 are the HAT identification pins, GPIO2/3 are the I2C bus, GPIO4 is the always-on 1-Wire pin.
-NOT_FOR_PORTS = {0, 1, 2, 3, 4}
-
-
-def load():
-    """
-    Returns (use_presence_pins, ports). If the table has a mistake, it is reported and
-    presence mode stays off, so a typo can never stop the program from starting.
-    """
-    try:
-        import ports_config
-    except ImportError:
-        return False, []
-
-    if not getattr(ports_config, "USE_PRESENCE_PINS", False):
-        return False, []
-
-    problems = []
-    ports = []
-    used = {}
-
-    for number, raw in enumerate(getattr(ports_config, "PORTS", []), start=1):
-        name = str(raw.get("name") or f"Port {number}")
-        port = {"name": name}
-        for field in ("presence", "data", "adc_channel"):
-            value = raw.get(field)
-            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                problems.append(f"{name}: '{field}' must be a whole number (it is {value!r})")
-            port[field] = value
-        for field in ("presence", "data"):
-            pin = port[field]
-            if isinstance(pin, int):
-                if pin in NOT_FOR_PORTS:
-                    problems.append(f"{name}: GPIO{pin} can't be used for '{field}' (reserved for I2C, 1-Wire or HAT identification)")
-                elif pin in used:
-                    problems.append(f"{name}: GPIO{pin} is already used by {used[pin]}")
-                else:
-                    used[pin] = f"{name} ({field})"
-        ports.append(port)
-
-    if not ports:
-        problems.append("the PORTS list is empty")
-
-    channels = [p["adc_channel"] for p in ports if isinstance(p["adc_channel"], int)]
-    if len(channels) != len(set(channels)):
-        problems.append("two ports share an adc_channel")
-
-    if problems:
-        print("Port settings (ports_config.py) have a problem, so presence pins are NOT being used:")
-        for line in problems:
-            print(f"  - {line}")
-        return False, []
-
-    names = ", ".join(f"{p['name']} (presence GPIO{p['presence']}, data GPIO{p['data']})" for p in ports)
-    print(f"Presence pins in use: {names}")
-    return True, ports
-__MULSECUBE_EOF__
-write_file "drivers/digital_output_driver.py" << '__MULSECUBE_EOF__'
-import time
-
-from gpiozero import InputDevice
-
-_pin_devices = {}   # gpio_pin -> InputDevice, kept open across reads for efficiency
-_presence_devices = {}   # presence pin -> InputDevice with the Pi's internal pull-up switched on
-_reported_errors = set()
-
-
-def read_raw(gpio_pin):
-    """
-    Reads a simple HIGH/LOW digital threshold output - e.g. an MQ-series gas
-    sensor's DO pin, which just says "above/below threshold", not a real
-    protocol. Returns 1 if triggered, 0 if not, or None on error.
-    """
-    try:
-        if gpio_pin not in _pin_devices:
-            _pin_devices[gpio_pin] = InputDevice(gpio_pin, pull_up=False)
-        return int(_pin_devices[gpio_pin].value)
-    except Exception as e:
-        print(f"  MQ-8 read error on GPIO{gpio_pin}: {e}")
-        return None
-
-
-def release(gpio_pin):
-    """Closes and forgets the handle on this pin (called when the sensor is unplugged)."""
-    device = _pin_devices.pop(gpio_pin, None)
-    if device is not None:
-        try:
-            device.close()
-        except Exception:
-            pass
-
-
-def read_presence(pin):
-    """
-    True if something is plugged into the port, False if not, None if the pin can't be
-    read reliably. The plug joins the presence wire to ground, so a plugged-in port reads
-    LOW, and the Pi's internal pull-up makes an empty port read HIGH.
-    """
-    try:
-        device = _presence_devices.get(pin)
-        if device is None:
-            device = _presence_devices[pin] = InputDevice(pin, pull_up=True)
-            time.sleep(0.05)                    # let the pull-up settle
-        samples = []
-        for _ in range(3):
-            samples.append(bool(device.is_active))      # is_active = the pin is LOW
-            time.sleep(0.01)
-    except Exception as e:
-        message = f"{type(e).__name__}: {e}"
-        if (pin, message) not in _reported_errors:
-            _reported_errors.add((pin, message))
-            print(f"  Presence pin GPIO{pin} problem: {message}")
-        return None
-    return samples[0] if all(x == samples[0] for x in samples) else None
-
-
-def release_presence_pins():
-    for pin in list(_presence_devices):
-        device = _presence_devices.pop(pin)
-        try:
-            device.close()
-        except Exception:
-            pass
-
-
-def has_open_pins():
-    """True while any pin is being held open for continuous reading."""
-    return bool(_pin_devices) or bool(_presence_devices)
-__MULSECUBE_EOF__
-write_file "profiles/mq8_profile.py" << '__MULSECUBE_EOF__'
-from sensor_profile import SensorProfile
-from sensor_measurement import SensorMeasurement
-from drivers import digital_output_driver, mq8_esp32_driver
-
-
-def _read(device_address):
-    # device_address is {"adc_channel": n} when the MQ-8 sits in a numbered port (analog only),
-    # or the GPIO number of its DO wire, or None if there is no DO wire (default channel).
-    if isinstance(device_address, dict):
-        alarm, channel = None, device_address.get("adc_channel")
-    else:
-        alarm = digital_output_driver.read_raw(device_address) if device_address is not None else None
-        channel = None
-    ppm = mq8_esp32_driver.read_ppm(channel)
-    if alarm is None and ppm is None:
-        return None
-    result = {}
-    if ppm is not None:
-        result["hydrogen_ppm"] = ppm
-    if alarm is not None:
-        result["gas_alarm_triggered"] = alarm
-    return result
-
-
-PROFILE = SensorProfile(
-    model="MQ-8",
-    protocol="Analog (AO via ESP32) + Digital Threshold (DO)",
-    is_analog=True,
-    identifier_type="manual_gpio",
-    identifier=None,
-    read_fn=_read,
-    release_fn=digital_output_driver.release,
-    works_without_pin=True,
-    measurements=[
-        SensorMeasurement("hydrogen_ppm", "ppm", 100, 10000),
-        SensorMeasurement("gas_alarm_triggered", "bool", 0, 1),
-    ],
-)
-__MULSECUBE_EOF__
-
-if [ -f ports_config.py ]; then
-  echo "Keeping your existing ports_config.py (your wiring settings are not touched)."
-else
-  echo "Creating ports_config.py (presence pins are OFF until you switch them on) ..."
-  write_file "ports_config.py" << '__MULSECUBE_EOF__'
-"""
-Your port wiring. Edit this to match your schematic, then change
-USE_PRESENCE_PINS to True and restart:   sudo systemctl restart mulsecube-main
-
-Each port has three things:
-  presence     the GPIO of the port's presence wire. The plug joins this wire to ground, so a
-               plugged-in port reads LOW. The Pi's own built-in pull-up makes an empty port
-               read HIGH - no resistor and no extra wire is needed.
-  data         the GPIO of the port's data wire (DHT, DS18B20, ...)
-  adc_channel  which ESP32 analog input that same data wire also feeds (0, 1 or 2), so an
-               analog sensor such as the MQ-8 can be read from any port.
-
-While USE_PRESENCE_PINS is False, the program behaves as before: it looks at the pins
-themselves to guess when something is plugged in.
-"""
-
-USE_PRESENCE_PINS = False
-
-PORTS = [
-    {"name": "Port 1", "presence": 9,  "data": 23, "adc_channel": 0},
-    {"name": "Port 2", "presence": 10, "data": 24, "adc_channel": 1},
-    {"name": "Port 3", "presence": 11, "data": 25, "adc_channel": 2},
-]
-__MULSECUBE_EOF__
-fi
-
-echo "Updating the MQ-8 driver (your calibration value is kept) ..."
-if ! python3 - << 'INNERPY'
-import sys
-path = "drivers/mq8_esp32_driver.py"
-s = open(path).read()
-if "def read_ppm(channel=None):" in s:
-    print("  already updated.")
-    sys.exit(0)
-head, sep, tail = s.partition("def read_ppm():")
-old = "voltage = esp32_serial_driver.read_channel(MQ8_CHANNEL)"
-if not sep or old not in tail:
-    print("  PROBLEM: the MQ-8 driver doesn't look the way this update expects.")
-    sys.exit(1)
-tail = tail.replace(old, "voltage = esp32_serial_driver.read_channel(MQ8_CHANNEL if channel is None else channel)", 1)
-open(path, "w").write(head + "def read_ppm(channel=None):" + tail)
-print("  updated.")
-INNERPY
-then
-  restore_backup
-  exit 1
-fi
-fix_owner drivers/mq8_esp32_driver.py
-
-echo
-echo "Checking every file ..."
-for f in "${FILES[@]}" ports_config.py drivers/mq8_esp32_driver.py; do
-  if ! python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$f" 2>/tmp/mulsecube_check.err; then
-    echo "PROBLEM in $f:"
-    cat /tmp/mulsecube_check.err
-    restore_backup
-    exit 1
-  fi
-done
-echo "All files check out."
-
-echo
-if systemctl list-unit-files mulsecube-main.service 2>/dev/null | grep -q mulsecube-main; then
-  echo "Restarting the sensor service (may ask for your password) ..."
-  if [ "$EUID" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi
-  $SUDO systemctl restart mulsecube-main.service
-  echo "Restarted."
-else
-  echo "The auto-start services aren't installed, so nothing was restarted."
-fi
-
-echo
-echo "Update complete. Your originals are in $BACKUP_DIR/ if you ever need them."
-echo "Presence pins are still OFF. When your ports are wired, edit ports_config.py,"
-echo "set USE_PRESENCE_PINS = True, and restart:   sudo systemctl restart mulsecube-main"

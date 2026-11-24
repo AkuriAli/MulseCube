@@ -67,6 +67,11 @@ class Recorder:
                 "received": time.time(),
             }
 
+    def forget_all(self):
+        """The sensor program restarted: forget every old value (a recording itself is untouched)."""
+        with self._data_lock:
+            self._latest.clear()
+
     def forget_model(self, model):
         """A sensor of this model was unplugged - stop recording its old values straight away."""
         with self._data_lock:

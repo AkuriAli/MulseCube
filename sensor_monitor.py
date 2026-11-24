@@ -7,7 +7,7 @@ import time
 
 import gpio_scanner
 import remote_selector
-from drivers import digital_output_driver, ds18b20_driver, i2c_bus_driver
+from drivers import digital_output_driver, ds18b20_driver, esp32_serial_driver, i2c_bus_driver
 from profile_registry import (
     find_by_family_code,
     get_i2c_profiles,
@@ -55,6 +55,7 @@ class SensorMonitor:
     PLUG_CONFIRM_READS = 2          # presence readings in a row before a plug / unplug is believed
     I2C_GRACE_SECONDS = 4           # after a plug-in, how long to wait for an I2C sensor to answer
     I2C_MATCH_SECONDS = 8           # an I2C sensor that appeared this close to a plug-in belongs to it
+    STATUS_CHECKS = 3               # cycles a sensor's reported problem must last before it is shown
     BUS_EMPTY_CHECKS = 3            # cycles with no sensor left on a 1-Wire bus before it is removed
     READ_TIMEOUT = 5                # seconds a single sensor read may take before we move on
 
@@ -80,6 +81,8 @@ class SensorMonitor:
         self.manual_thread = None
         self._last_gpio_scan = 0.0
         self._added_at = {}                 # sensor key -> when it was connected
+        self.status_counts = {}             # sensor key -> cycles its status_fn has reported a problem
+        self.status_shown = {}              # sensor key -> the problem currently on the dashboard
         self._last_port_scan = 0.0
         self.use_presence, port_list = port_settings.load()
         self.ports = [dict(p, state="empty", plugged_reads=0, unplugged_reads=0, since=0.0, owner=None)
@@ -92,6 +95,8 @@ class SensorMonitor:
         sensor = self.sensors.get(key)
         model = sensor.profile.model if sensor and sensor.profile else "sensor"
         kind, where = key
+        if kind == "analog":
+            return f"{model} on ESP32 GPIO{where}"
         if kind == "manual":
             return f"{model} (analog reading only)"
         if kind == "gpio":
@@ -108,7 +113,40 @@ class SensorMonitor:
             return f"GPIO{where}"
         if kind == "i2c":
             return f"I2C {hex(where)}"
+        if kind == "analog":
+            return f"ESP32 GPIO{where}"
         return str(where)            # 1-Wire serial number, or the model name for a manual sensor
+
+    def _check_status(self, key, sensor):
+        """
+        Some sensors can explain a problem that would otherwise be silent (an MQ-8 with no ESP32
+        data, or not yet calibrated). If it lasts a few cycles, say so on the dashboard - once.
+        """
+        status_fn = getattr(sensor.profile, "status_fn", None)
+        if status_fn is None:
+            return
+        try:
+            problem = status_fn(sensor.device_address)
+        except Exception:
+            problem = None
+        if not problem:
+            self.status_counts.pop(key, None)
+            self._withdraw_status(key)
+            return
+        count = self.status_counts.get(key, 0) + 1
+        self.status_counts[key] = count
+        if count >= self.STATUS_CHECKS and self.status_shown.get(key) != problem:
+            self._withdraw_status(key)
+            text = f"{self._describe(key)}: {problem}"
+            print(f"  {text}")
+            self._show_notice(("status", key), f"notice-status-{next(self._notice_ids)}", text)
+            self.status_shown[key] = problem
+
+    def _withdraw_status(self, key):
+        notice = self.notices.pop(("status", key), None)
+        if notice is not None:
+            notice.set()
+        self.status_shown.pop(key, None)
 
     def _owned_pins(self):
         return ({where for (kind, where) in self.sensors if kind == "gpio"}
@@ -134,6 +172,8 @@ class SensorMonitor:
         self.ever_read.discard(key)
         self._readers.pop(key, None)
         self._added_at.pop(key, None)
+        self.status_counts.pop(key, None)
+        self._withdraw_status(key)
         if sensor is None:
             return
 
@@ -460,8 +500,10 @@ class SensorMonitor:
 
         free_pins = self._free_pins()
 
+        ports = self.ports if self.use_presence else None
+
         def ask():
-            self.manual_results.put(choose_manual_sensor(free_pins))
+            self.manual_results.put(choose_manual_sensor(free_pins, ports))
 
         self.manual_thread = threading.Thread(target=ask, daemon=True)
         self.manual_thread.start()
@@ -482,20 +524,32 @@ class SensorMonitor:
                 else:
                     self._start_probe(pin, explicit=True)
                 continue
+            if profile.works_without_pin:                   # analog-only (MQ-8): pin = the ESP32 pin
+                self._add_analog(profile, pin)
+                continue
             if pin is None:
-                key = ("manual", profile.model)
-                if key in self.sensors:
-                    print(f"  {profile.model} is already added - manual add ignored.")
-                    continue
-                sensor = build_gpio_sensor(profile, None)
-                if sensor is not None:
-                    self._add(key, sensor)
                 continue
             if ("gpio", pin) in self.sensors or pin in self.pending:
                 print(f"  GPIO{pin} is already in use - manual add ignored.")
                 continue
             self.skipped.discard(pin)
             self._connect_gpio_sensor(profile, pin)
+
+    def _add_analog(self, profile, esp32_pin):
+        """An analog-only sensor, identified by the ESP32 pin its analog wire is on."""
+        channel = esp32_serial_driver.channel_for_pin(esp32_pin)
+        key = ("analog", esp32_pin)
+        if channel is None:
+            print(f"  ESP32 GPIO{esp32_pin} isn't one of the pins the ESP32 sketch reads - manual add ignored.")
+            return
+        if key in self.sensors:
+            print(f"  {profile.model} is already added on ESP32 GPIO{esp32_pin} - manual add ignored.")
+            return
+        sensor = build_gpio_sensor(profile, None)
+        if sensor is None:
+            return
+        sensor.device_address = {"adc_channel": channel}
+        self._add(key, sensor)
 
     # ------------------------------------------------------ reading sensors --
 
@@ -532,6 +586,7 @@ class SensorMonitor:
     def _read_and_publish(self):
         for key, sensor in list(self.sensors.items()):
             readings, problem = self._read_isolated(key, sensor)
+            self._check_status(key, sensor)
 
             if not readings:
                 print(f"  {sensor.profile.model}: values not available"

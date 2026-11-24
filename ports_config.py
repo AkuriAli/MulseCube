@@ -14,7 +14,7 @@ While USE_PRESENCE_PINS is False, the program behaves as before: it looks at the
 themselves to guess when something is plugged in.
 """
 
-USE_PRESENCE_PINS = True
+USE_PRESENCE_PINS = False
 
 PORTS = [
     {"name": "Port 1", "presence": 9,  "data": 23, "adc_channel": 0},

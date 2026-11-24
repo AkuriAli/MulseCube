@@ -102,9 +102,21 @@ def selection_request():
     pending_selections[request_id] = {
         "prompt": data["prompt"],
         "options": data["options"],
+        "kind": data.get("kind", "choice"),
         "answered": False,
         "choice": None,
     }
+    return jsonify({"status": "ok"})
+
+
+@app.route("/api/live/reset", methods=["POST"])
+def live_reset():
+    """The sensor program (re)started: drop live panels and questions from an earlier run."""
+    latest_readings.clear()
+    reading_history.clear()
+    pending_selections.clear()
+    if recorder is not None:
+        recorder.forget_all()
     return jsonify({"status": "ok"})
 
 
@@ -242,8 +254,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <title>MulseCube</title>
 <style>
   /* Fonts are served from this Pi (static/fonts/), not from the internet.
-     font-display: swap means text shows immediately in a fallback font
-     and switches over the instant the local file loads. */
+     font-display: swap shows text immediately in a fallback font. */
   @font-face { font-family: 'Source Serif 4'; font-weight: 500; font-display: swap;
     src: url('/static/fonts/source-serif-4-latin-500-normal.woff2') format('woff2'); }
   @font-face { font-family: 'Source Serif 4'; font-weight: 600; font-display: swap;
@@ -258,287 +269,383 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     src: url('/static/fonts/ibm-plex-mono-latin-600-normal.woff2') format('woff2'); }
 
   :root {
-    --bg: #EDEEE9;
+    --bg: #EEF0EC;
     --panel: #FFFFFF;
     --ink: #1B2430;
     --ink-soft: #5B6472;
     --live: #1F6F78;
+    --live-dark: #185A62;
+    --live-soft: #E2EFF0;
     --stale: #B23B3B;
+    --stale-soft: #F8E8E8;
     --alert: #A8672B;
-    --hairline: #D7D9D2;
+    --alert-soft: #F8EEE1;
+    --hairline: #DADDD6;
+    --radius: 16px;
+    --shadow: 0 1px 2px rgba(27, 36, 48, 0.06), 0 6px 18px rgba(27, 36, 48, 0.05);
+    --shadow-hover: 0 2px 4px rgba(27, 36, 48, 0.08), 0 14px 30px rgba(27, 36, 48, 0.11);
+    --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+    --mono: 'IBM Plex Mono', ui-monospace, 'Courier New', monospace;
   }
 
   * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
 
   body {
     margin: 0;
+    min-height: 100vh;
     background: var(--bg);
+    background-image: radial-gradient(1100px 380px at 8% -8%, rgba(31, 111, 120, 0.10), transparent 62%);
+    background-repeat: no-repeat;
     color: var(--ink);
     font-family: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
-    padding: 2.5rem clamp(1rem, 4vw, 3rem);
+    padding: 2rem clamp(1rem, 4vw, 3rem) 3rem;
   }
 
+  /* ---------- header ---------- */
   header {
     display: flex;
     justify-content: space-between;
-    align-items: baseline;
-    border-bottom: 1px solid var(--hairline);
-    padding-bottom: 1.25rem;
-    margin-bottom: 2rem;
+    align-items: center;
     flex-wrap: wrap;
-    gap: 0.75rem;
+    gap: 0.9rem 1rem;
+    padding-bottom: 1.25rem;
+    margin-bottom: 1.5rem;
+    border-bottom: 1px solid var(--hairline);
   }
+
+  .brand { display: flex; align-items: center; gap: 0.75rem; min-width: 0; }
+
+  .brand-mark {
+    width: 40px; height: 40px;
+    border-radius: 12px;
+    background: linear-gradient(145deg, #2A8791, var(--live-dark));
+    color: #fff;
+    display: grid; place-items: center;
+    box-shadow: 0 6px 14px rgba(31, 111, 120, 0.32);
+    flex: none;
+  }
+  .brand-mark svg { width: 23px; height: 23px; }
 
   h1 {
     font-family: 'Source Serif 4', Georgia, 'Times New Roman', serif;
     font-weight: 600;
-    font-size: 1.75rem;
+    font-size: 1.65rem;
     margin: 0;
     letter-spacing: 0.01em;
   }
 
+  .header-right { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+
   #summary {
-    font-size: 0.9rem;
-    color: var(--ink-soft);
-  }
-
-  .header-right {
-    display: flex;
-    align-items: baseline;
-    gap: 1rem;
-    flex-wrap: wrap;
-  }
-
-  #add-sensor {
-    font-family: inherit;
+    display: inline-flex; align-items: center; gap: 0.5rem;
     font-size: 0.85rem;
+    color: var(--ink-soft);
+    background: var(--panel);
+    border: 1px solid var(--hairline);
+    border-radius: 999px;
+    padding: 0.38rem 0.85rem;
+  }
+  #summary::before {
+    content: "";
+    width: 0.5rem; height: 0.5rem; border-radius: 50%;
+    background: var(--live);
+    animation: ping 2.2s ease-out infinite;
+  }
+
+  /* ---------- buttons ---------- */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem;
+    font-family: inherit; font-size: 0.85rem; font-weight: 500;
     color: var(--ink);
     background: var(--panel);
     border: 1px solid var(--hairline);
-    padding: 0.4rem 0.8rem;
+    border-radius: 999px;
+    padding: 0.5rem 1rem;
     cursor: pointer;
+    transition: border-color 0.2s, background 0.2s, color 0.2s, box-shadow 0.2s, transform 0.15s;
   }
+  .btn svg { width: 16px; height: 16px; flex: none; }
+  .btn:hover:not(:disabled) { border-color: var(--live); box-shadow: 0 3px 10px rgba(31, 111, 120, 0.16); }
+  .btn:active:not(:disabled) { transform: scale(0.97); }
+  .btn:disabled { opacity: 0.5; cursor: default; }
+  .btn.primary { background: var(--live); border-color: var(--live); color: #fff; }
+  .btn.primary:hover:not(:disabled) { background: var(--live-dark); border-color: var(--live-dark); }
 
-  #add-sensor:hover { border-color: var(--live); }
-
+  /* ---------- recorder ---------- */
   #recorder {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 0.75rem 2rem;
+    position: relative;
+    overflow: hidden;
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+    gap: 0.9rem 1.75rem;
     background: var(--panel);
-    border: 1px solid var(--hairline);
-    border-top: 3px solid var(--hairline);
-    padding: 0.9rem 1.25rem;
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 1rem 1.25rem 1rem 1.5rem;
     margin-bottom: 1.5rem;
   }
-
-  #recorder.recording { border-top-color: var(--stale); }
-
-  .rec-group {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-    flex-wrap: wrap;
+  #recorder::before {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 5px;
+    background: var(--hairline); transition: background 0.3s;
   }
+  #recorder.recording::before { background: var(--stale); }
 
-  .rec-field {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    font-size: 0.8rem;
-    color: var(--ink-soft);
-  }
+  .rec-group { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; min-width: 0; }
+  .rec-field { display: flex; align-items: center; gap: 0.5rem; font-size: 0.8rem; color: var(--ink-soft); min-width: 0; }
+  .rec-field.grow { flex: 1 1 15rem; }
 
-  #recorder select,
-  #recorder button {
-    font-family: inherit;
-    font-size: 0.85rem;
+  #recorder select {
+    font-family: inherit; font-size: 0.85rem;
     color: var(--ink);
-    background: var(--panel);
+    background: var(--bg);
     border: 1px solid var(--hairline);
-    padding: 0.4rem 0.7rem;
+    border-radius: 10px;
+    padding: 0.48rem 0.6rem;
+    min-width: 0; max-width: 100%;
+    text-overflow: ellipsis;
     cursor: pointer;
+    transition: border-color 0.2s;
   }
-
-  #recorder select { max-width: 22rem; }
-
-  #recorder button:hover:not(:disabled),
+  .rec-field.grow select { flex: 1 1 auto; width: 100%; max-width: 26rem; }
   #recorder select:hover:not(:disabled) { border-color: var(--live); }
-
-  #recorder button:disabled,
   #recorder select:disabled { opacity: 0.5; cursor: default; }
 
-  #rec-toggle {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0.5rem;
-    min-width: 10rem;
-  }
+  #rec-toggle { min-width: 9.5rem; }
+  #rec-toggle .dot { width: 0.65rem; height: 0.65rem; border-radius: 50%; background: var(--stale); transition: border-radius 0.25s; }
+  #recorder.recording #rec-toggle { border-color: var(--stale); color: var(--stale); background: var(--stale-soft); }
+  #recorder.recording #rec-toggle .dot { border-radius: 2px; animation: rec-pulse 1.6s ease-in-out infinite; }
 
-  #rec-toggle .dot {
-    width: 0.65rem;
-    height: 0.65rem;
-    border-radius: 50%;
-    background: var(--stale);
-  }
-
-  #recorder.recording #rec-toggle { border-color: var(--stale); }
-  #recorder.recording #rec-toggle .dot { border-radius: 0; animation: rec-pulse 1.6s ease-in-out infinite; }
-
-  @keyframes rec-pulse { 50% { opacity: 0.35; } }
-  @media (prefers-reduced-motion: reduce) {
-    #recorder.recording #rec-toggle .dot { animation: none; }
-  }
-
-  #rec-status {
-    font-family: 'IBM Plex Mono', ui-monospace, monospace;
-    font-size: 0.8rem;
-    color: var(--ink-soft);
-  }
-
+  #rec-status { font-family: var(--mono); font-size: 0.8rem; color: var(--ink-soft); overflow-wrap: anywhere; }
   #recorder.recording #rec-status { color: var(--stale); }
-
-  #rec-message { font-size: 0.8rem; color: var(--ink-soft); }
+  #rec-message { font-size: 0.8rem; color: var(--ink-soft); overflow-wrap: anywhere; min-width: 0; }
   #rec-message.error { color: var(--stale); }
 
+  /* ---------- panels ---------- */
   #grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-    gap: 1px;
-    background: var(--hairline);
-    border: 1px solid var(--hairline);
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
+    gap: 1rem;
   }
 
   .panel {
+    position: relative;
+    overflow: hidden;
+    min-width: 0;
     background: var(--panel);
-    padding: 1.5rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.6rem;
-    border-top: 3px solid var(--live);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 1.25rem 1.25rem 1.05rem;
+    display: flex; flex-direction: column; gap: 0.45rem;
     cursor: pointer;
+    animation: rise 0.55s var(--ease) both;
+    transition: transform 0.25s var(--ease), box-shadow 0.25s var(--ease), opacity 0.3s;
+    -webkit-tap-highlight-color: transparent;
   }
-
-  .panel.stale { border-top-color: var(--stale); }
-  .panel.alert { border-top-color: var(--alert); }
-
-  .panel .port-label {
-    font-size: 0.75rem;
-    color: var(--ink-soft);
-    letter-spacing: 0.04em;
+  .panel::before {
+    content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px;
+    background: var(--live); transition: background 0.3s;
   }
+  .panel:hover { transform: translateY(-2px); box-shadow: var(--shadow-hover); }
+  .panel:focus-visible { outline: 2px solid var(--live); outline-offset: 2px; }
+  .panel.stale::before { background: var(--stale); }
+  .panel.alert::before { background: var(--alert); }
+  .panel.stale { opacity: 0.88; }
+  .panel.leaving { animation: leave 0.26s ease forwards; pointer-events: none; }
+  .panel.expanded { grid-column: 1 / -1; }
 
-  .panel .measurement {
-    font-size: 0.95rem;
-    color: var(--ink);
-  }
+  .panel-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; }
+  .titles { min-width: 0; }
 
-  .panel .value {
-    font-family: 'IBM Plex Mono', ui-monospace, 'Courier New', monospace;
-    font-weight: 600;
-    font-size: 2.4rem;
-    font-variant-numeric: tabular-nums;
-    line-height: 1.1;
+  .icon-tile {
+    width: 46px; height: 46px; flex: none;
+    border-radius: 13px;
+    background: var(--live-soft); color: var(--live);
+    display: grid; place-items: center;
+    transition: background 0.3s, color 0.3s, transform 0.3s var(--ease);
   }
+  .icon-tile svg { width: 27px; height: 27px; }
+  .panel:hover .icon-tile { transform: rotate(-6deg) scale(1.06); }
+  .panel.stale .icon-tile { background: var(--stale-soft); color: var(--stale); }
+  .panel.alert .icon-tile { background: var(--alert-soft); color: var(--alert); }
+
+  .panel .port-label { font-size: 0.72rem; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-soft); }
+  .panel .measurement { font-size: 1rem; color: var(--ink); overflow-wrap: anywhere; }
+
+  .panel .value { font-family: var(--mono); font-weight: 600; line-height: 1.1; margin-top: 0.35rem; overflow-wrap: anywhere; }
+  .panel .num { font-size: clamp(1.9rem, 6.5vw, 2.4rem); font-variant-numeric: tabular-nums; }
+  .panel .unit { font-size: 1rem; font-weight: 500; color: var(--ink-soft); margin-left: 0.25rem; font-family: 'IBM Plex Sans', system-ui, sans-serif; }
+  .panel .value.tick { animation: tick 0.8s var(--ease); }
 
   .panel .status {
-    font-size: 0.78rem;
-    color: var(--live);
+    display: inline-flex; align-items: center; gap: 0.45rem; align-self: flex-start;
+    font-size: 0.76rem; color: var(--live);
+    background: var(--live-soft); border-radius: 999px; padding: 0.2rem 0.6rem;
+    transition: background 0.3s, color 0.3s;
   }
+  .panel .pulse { width: 0.42rem; height: 0.42rem; border-radius: 50%; background: currentColor; animation: ping 2.2s ease-out infinite; }
+  .panel.stale .status { color: var(--stale); background: var(--stale-soft); }
+  .panel.stale .pulse { animation: none; }
+  .panel.alert .status { color: var(--alert); background: var(--alert-soft); }
 
-  .panel.stale .status { color: var(--stale); }
-  .panel.alert .status { color: var(--alert); }
+  .panel .range-note { font-size: 0.74rem; color: var(--alert); }
+  .panel .range-note[hidden] { display: none; }
 
-  .panel .range-note {
-    font-size: 0.72rem;
-    color: var(--alert);
-  }
+  .panel .expand-hint { display: flex; align-items: center; gap: 0.35rem; font-size: 0.72rem; color: var(--ink-soft); letter-spacing: 0.03em; }
+  .panel .chev { width: 12px; height: 12px; transition: transform 0.3s var(--ease); }
+  .panel.expanded .chev { transform: rotate(180deg); }
 
-  .panel .chart {
-    width: 100%;
-    height: 280px;
-    margin-top: 0.5rem;
-    border: 1px solid var(--hairline);
-    background: var(--panel);
-  }
-
-  .panel.expanded {
-    grid-column: 1 / -1;
-  }
-
-  .panel .expand-hint {
-    font-size: 0.7rem;
-    color: var(--ink-soft);
-    letter-spacing: 0.03em;
-  }
+  .chart-wrap { display: grid; grid-template-rows: 0fr; transition: grid-template-rows 0.38s var(--ease), margin-top 0.38s var(--ease); }
+  .chart-wrap > div { overflow: hidden; min-height: 0; }
+  .panel.expanded .chart-wrap { grid-template-rows: 1fr; margin-top: 0.6rem; }
+  .panel .chart { display: block; width: 100%; height: 280px; border: 1px solid var(--hairline); border-radius: 10px; background: var(--panel); }
 
   #empty {
-    padding: 3rem 1rem;
-    text-align: center;
-    color: var(--ink-soft);
-    border: 1px dashed var(--hairline);
-  }
-
-  #selection-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(27, 36, 48, 0.55);
     display: none;
-    align-items: center;
-    justify-content: center;
-    z-index: 10;
+    text-align: center; padding: 3rem 1.25rem;
+    color: var(--ink-soft);
+    background: var(--panel); border: 1px dashed var(--hairline); border-radius: var(--radius);
   }
+  #empty .empty-icon { width: 56px; height: 56px; margin: 0 auto 0.9rem; border-radius: 16px; background: var(--live-soft); color: var(--live); display: grid; place-items: center; animation: float 3.4s ease-in-out infinite; }
+  #empty .empty-icon svg { width: 30px; height: 30px; }
+
+  /* ---------- popup questions ---------- */
+  #selection-overlay {
+    position: fixed; inset: 0; z-index: 20;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(27, 36, 48, 0.5);
+    -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
+    visibility: hidden; opacity: 0; pointer-events: none;
+    transition: opacity 0.22s, visibility 0.22s;
+  }
+  #selection-overlay.open { visibility: visible; opacity: 1; pointer-events: auto; }
 
   #selection-box {
     background: var(--panel);
-    border: 1px solid var(--hairline);
-    padding: 2rem;
-    max-width: 420px;
-    width: 90%;
+    border-radius: 20px;
+    padding: 1.5rem;
+    width: calc(100% - 2rem); max-width: 440px; max-height: 88vh; overflow-y: auto;
+    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.28);
+    transform: translateY(14px) scale(0.98);
+    transition: transform 0.3s var(--ease);
   }
+  #selection-overlay.open #selection-box { transform: none; }
 
   #selection-prompt {
     font-family: 'Source Serif 4', Georgia, 'Times New Roman', serif;
-    font-size: 1.15rem;
-    margin-bottom: 1.25rem;
+    font-size: 1.15rem; line-height: 1.35;
+    margin-bottom: 1.1rem;
   }
 
   .selection-option {
-    display: block;
-    width: 100%;
-    text-align: left;
-    padding: 0.75rem 1rem;
-    margin-bottom: 0.5rem;
+    display: block; width: 100%; text-align: left;
+    padding: 0.8rem 1rem; margin-bottom: 0.5rem;
     background: var(--bg);
-    border: 1px solid var(--hairline);
+    border: 1px solid var(--hairline); border-radius: 12px;
     color: var(--ink);
-    font-family: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
-    font-size: 0.95rem;
+    font-family: inherit; font-size: 0.95rem;
     cursor: pointer;
+    transition: border-color 0.18s, background 0.18s, transform 0.12s;
+  }
+  .selection-option:hover { border-color: var(--live); background: var(--live-soft); }
+  .selection-option:active { transform: scale(0.985); }
+  .selection-option.ghost { background: transparent; color: var(--ink-soft); text-align: center; }
+
+  .search-wrap { margin-bottom: 0.75rem; }
+  #sel-search {
+    width: 100%;
+    font-family: inherit; font-size: 1rem;
+    padding: 0.85rem 1rem;
+    border: 1.5px solid var(--hairline); border-radius: 12px;
+    background: var(--bg); color: var(--ink);
+    outline: none;
+    transition: border-color 0.2s, box-shadow 0.2s, background 0.2s;
+  }
+  #sel-search:focus { border-color: var(--live); background: #fff; box-shadow: 0 0 0 4px rgba(31, 111, 120, 0.14); }
+
+  .results { display: none; margin-top: 0.5rem; max-height: 240px; overflow-y: auto; background: #fff; border: 1px solid var(--hairline); border-radius: 12px; }
+  .results.open { display: block; animation: drop 0.2s var(--ease); }
+  .result {
+    display: flex; justify-content: space-between; align-items: center; gap: 0.75rem;
+    width: 100%; text-align: left;
+    padding: 0.75rem 1rem;
+    background: #fff; border: 0; border-bottom: 1px solid var(--hairline);
+    font-family: inherit; font-size: 0.95rem; color: var(--ink);
+    cursor: pointer;
+    transition: background 0.12s;
+  }
+  .result:last-child { border-bottom: 0; }
+  .result:hover, .result.active { background: var(--live-soft); }
+  .result mark { background: transparent; color: var(--live); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+  .r-hint { font-size: 0.75rem; color: var(--ink-soft); white-space: nowrap; }
+  .result.none { display: block; color: var(--ink-soft); cursor: default; }
+  .result.none:hover { background: #fff; }
+
+  /* ---------- motion ---------- */
+  @keyframes rise  { from { opacity: 0; transform: translateY(12px) scale(0.985); } to { opacity: 1; transform: none; } }
+  @keyframes leave { to { opacity: 0; transform: scale(0.94); } }
+  @keyframes tick  { 0% { color: var(--live); transform: translateY(-3px); } 100% { color: inherit; transform: none; } }
+  @keyframes ping  { 0% { box-shadow: 0 0 0 0 rgba(31, 111, 120, 0.45); } 70%, 100% { box-shadow: 0 0 0 7px rgba(31, 111, 120, 0); } }
+  @keyframes rec-pulse { 50% { opacity: 0.35; } }
+  @keyframes drop  { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+  @keyframes float { 50% { transform: translateY(-5px); } }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition-duration: 0.01ms !important; }
   }
 
-  .selection-option:hover {
-    border-color: var(--live);
+  /* ---------- phones ---------- */
+  @media (max-width: 640px) {
+    body { padding: 1.1rem 0.85rem 2.5rem; }
+    header { margin-bottom: 1.1rem; padding-bottom: 1rem; }
+    h1 { font-size: 1.4rem; }
+    .brand-mark { width: 36px; height: 36px; border-radius: 11px; }
+    .header-right { width: 100%; justify-content: space-between; }
+    #add-sensor { flex: 1 1 auto; }
+
+    #recorder { padding: 1rem 1rem 1rem 1.25rem; gap: 0.85rem; }
+    .rec-group { width: 100%; }
+    #rec-toggle, #rec-download { width: 100%; }
+    .rec-field { flex: 1 1 100%; flex-wrap: wrap; }
+    .rec-field select, .rec-field.grow select { width: 100%; max-width: 100%; flex: 1 1 100%; font-size: 0.95rem; padding: 0.6rem 0.7rem; }
+    #rec-status { width: 100%; }
+
+    #grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.7rem; }
+    .panel { padding: 0.95rem 0.95rem 0.85rem; gap: 0.35rem; }
+    .panel .num { font-size: clamp(1.5rem, 7.4vw, 1.95rem); }
+    .panel .unit { font-size: 0.85rem; margin-left: 0.15rem; }
+    .panel .measurement { font-size: 0.92rem; }
+    .panel .status { font-size: 0.7rem; padding: 0.18rem 0.5rem; }
+    .icon-tile { width: 36px; height: 36px; border-radius: 11px; }
+    .icon-tile svg { width: 21px; height: 21px; }
+    .panel .chart { height: 220px; }
+
+    #selection-overlay { align-items: flex-end; }
+    #selection-box { width: 100%; max-width: none; border-radius: 22px 22px 0 0; padding: 1.35rem 1.1rem 1.6rem; transform: translateY(40px); }
+    #sel-search { font-size: 1.05rem; }
+    .result { padding: 0.9rem 1rem; }
+  }
+
+  @media (max-width: 359px) {
+    #grid { grid-template-columns: minmax(0, 1fr); }
   }
 </style>
 </head>
 <body>
 
 <header>
-  <h1>MulseCube</h1>
+  <div class="brand">
+    <span class="brand-mark"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3.5l11 6v13l-11 6-11-6v-13z"/><path d="M16 15.5v13M16 15.5l-11-6M16 15.5l11-6"/></svg></span>
+    <h1>MulseCube</h1>
+  </div>
   <div class="header-right">
     <span id="summary">Waiting for readings&hellip;</span>
-    <button id="add-sensor" type="button">+ Add sensor manually</button>
+    <button id="add-sensor" class="btn" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>Add sensor manually</button>
   </div>
 </header>
 
 <section id="recorder">
   <div class="rec-group">
-    <button id="rec-toggle" type="button"><span class="dot"></span><span id="rec-toggle-label">Record</span></button>
-    <label class="rec-field">Save a reading every
+    <button id="rec-toggle" class="btn" type="button"><span class="dot"></span><span id="rec-toggle-label">Record</span></button>
+    <label class="rec-field">Save every
       <select id="rec-interval">
         <option value="2">2 seconds</option>
         <option value="5">5 seconds</option>
@@ -551,19 +658,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <span id="rec-status">Not recording</span>
   </div>
   <div class="rec-group">
-    <label class="rec-field">Recording
+    <label class="rec-field grow">Recording
       <select id="rec-session"><option value="">None yet</option></select>
     </label>
-    <button id="rec-download" type="button" disabled>Download Excel</button>
+    <button id="rec-download" class="btn primary" type="button" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v8M4.8 7.6L8 10.8l3.2-3.2M3 13.5h10"/></svg>Download Excel</button>
     <span id="rec-message"></span>
   </div>
 </section>
 
 <div id="grid"></div>
-<div id="empty" style="display:none;">No sensors reporting yet. Connect a sensor and confirm it on the dashboard to see live values here.</div>
+<div id="empty">
+  <div class="empty-icon"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3.5l11 6v13l-11 6-11-6v-13z"/><path d="M16 15.5v13M16 15.5l-11-6M16 15.5l11-6"/></svg></div>
+  No sensors reporting yet. Plug a sensor in, or press &ldquo;Add sensor manually&rdquo;, to see live values here.
+</div>
 
 <div id="selection-overlay">
-  <div id="selection-box">
+  <div id="selection-box" role="dialog" aria-modal="true" aria-labelledby="selection-prompt">
     <div id="selection-prompt"></div>
     <div id="selection-options"></div>
   </div>
@@ -805,10 +915,136 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     try {
       const res = await fetch(`/api/history?model=${encodeURIComponent(model)}&type=${encodeURIComponent(type)}`);
       const points = await res.json();
-      drawLineChart(canvas, points, minRange, maxRange, unit, type);
+      drawLineChart(canvas, points, minRange, maxRange, UNIT_DISPLAY[unit] || unit, type);
     } catch (e) {
       // ignore transient errors
     }
+  }
+
+  // ---- Sensor pictures (drawn here as simple icons, so nothing is downloaded) ----
+  const ICON_CLIMATE = '<path d="M11 19.2V7a3 3 0 0 1 6 0v12.2a5 5 0 1 1-6 0z"/><path d="M14 11v10"/><circle cx="14" cy="23" r="1.7" fill="currentColor" stroke="none"/><path d="M24 12.5c-2.2 2.9-3.8 4.8-3.8 6.8a3.8 3.8 0 0 0 7.6 0c0-2-1.6-3.9-3.8-6.8z"/>';
+  const ICON_PROBE = '<g transform="rotate(45 16 16)"><rect x="12.6" y="2.5" width="6.8" height="16" rx="3.4"/><path d="M16 18.5V29.5"/><path d="M14.4 7.5h3.2M14.4 11h3.2"/></g>';
+  const ICON_SUN = '<circle cx="16" cy="16" r="5.4"/><path d="M16 3.8v3M16 25.2v3M3.8 16h3M25.2 16h3M7.4 7.4l2.1 2.1M22.5 22.5l2.1 2.1M24.6 7.4l-2.1 2.1M9.5 22.5l-2.1 2.1"/>';
+  const ICON_GAS = '<circle cx="16" cy="16" r="11.5"/><circle cx="16" cy="16" r="7.4" stroke-dasharray="2 2.6"/><circle cx="13.5" cy="16" r="2.5"/><circle cx="18.5" cy="16" r="2.5"/>';
+  const ICON_CHIP = '<rect x="9" y="9" width="14" height="14" rx="2.6"/><path d="M13 5v4M19 5v4M13 23v4M19 23v4M5 13h4M5 19h4M23 13h4M23 19h4"/>';
+
+  function sensorIcon(model) {
+    const m = String(model).toUpperCase();
+    let body = ICON_CHIP;
+    if (m.startsWith('DHT')) body = ICON_CLIMATE;
+    else if (m.startsWith('DS18')) body = ICON_PROBE;
+    else if (m.startsWith('LTR')) body = ICON_SUN;
+    else if (m.startsWith('MQ')) body = ICON_GAS;
+    return '<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + body + '</svg>';
+  }
+
+  const UNIT_DISPLAY = {'Cel': '°C'};
+
+  function esc(text) {
+    return String(text).replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+  }
+
+  // ---- Popup questions ----
+  const popup = {signature: ''};
+
+  function closePopup() {
+    document.getElementById('selection-overlay').classList.remove('open');
+    popup.signature = '';
+  }
+
+  async function answerSelection(requestId, choice) {
+    closePopup();
+    await fetch('/api/selection-answer', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({request_id: requestId, choice: choice})
+    });
+  }
+
+  function buildChoices(container, requestId, options) {
+    options.forEach(option => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'selection-option' + ((option === 'Cancel' || option.startsWith('Skip')) ? ' ghost' : '');
+      btn.textContent = option;
+      btn.onclick = () => answerSelection(requestId, option);
+      container.appendChild(btn);
+    });
+  }
+
+  // A box to type in. Nothing is listed until something is typed; then every option whose
+  // number contains what was typed is shown (typing 1 lists 12, 13, 16 ... and 21).
+  function buildSearch(container, requestId, options) {
+    container.innerHTML =
+      '<div class="search-wrap">' +
+        '<input id="sel-search" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" ' +
+          'placeholder="Type a pin number, for example 12" aria-label="Search for a GPIO pin">' +
+        '<div id="sel-results" class="results" role="listbox"></div>' +
+      '</div>' +
+      '<button type="button" class="selection-option ghost" id="sel-cancel">Cancel</button>';
+
+    const input = container.querySelector('#sel-search');
+    const results = container.querySelector('#sel-results');
+    let shown = [];
+    let active = -1;
+
+    function render() {
+      const query = input.value.replace(/[^0-9]/g, '');
+      results.innerHTML = '';
+      shown = [];
+      active = -1;
+      if (!query) { results.classList.remove('open'); return; }
+
+      shown = options
+        .filter(o => String(o.value).includes(query))
+        .sort((a, b) => {
+          const aStarts = String(a.value).startsWith(query) ? 0 : 1;
+          const bStarts = String(b.value).startsWith(query) ? 0 : 1;
+          return aStarts - bStarts || Number(a.value) - Number(b.value);
+        });
+
+      if (shown.length === 0) {
+        const none = document.createElement('div');
+        none.className = 'result none';
+        none.textContent = 'No free pin matches ' + query;
+        results.appendChild(none);
+      }
+      shown.forEach((o, i) => {
+        const value = String(o.value);
+        const at = value.indexOf(query);
+        const label = String(o.label).startsWith('GPIO')
+          ? 'GPIO' + esc(value.slice(0, at)) + '<mark>' + esc(query) + '</mark>' + esc(value.slice(at + query.length))
+          : esc(o.label);
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'result';
+        row.setAttribute('role', 'option');
+        row.innerHTML = '<span class="r-label">' + label + '</span><span class="r-hint">' + esc(o.hint || '') + '</span>';
+        row.addEventListener('click', () => answerSelection(requestId, o.value));
+        results.appendChild(row);
+      });
+      results.classList.add('open');
+    }
+
+    function highlight(delta) {
+      if (!shown.length) return;
+      active = (active + delta + shown.length) % shown.length;
+      Array.from(results.querySelectorAll('.result')).forEach((row, i) => row.classList.toggle('active', i === active));
+      const row = results.querySelectorAll('.result')[active];
+      if (row && row.scrollIntoView) row.scrollIntoView({block: 'nearest'});
+    }
+
+    input.addEventListener('input', render);
+    input.addEventListener('keydown', e => {
+      if (e.key === 'ArrowDown') { e.preventDefault(); highlight(1); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); highlight(-1); }
+      else if (e.key === 'Enter') {
+        e.preventDefault();
+        const pick = shown[active >= 0 ? active : 0];
+        if (pick) answerSelection(requestId, pick.value);
+      } else if (e.key === 'Escape') { input.value = ''; render(); }
+    });
+    container.querySelector('#sel-cancel').addEventListener('click', () => answerSelection(requestId, 'Cancel'));
   }
 
   async function checkPendingSelections() {
@@ -822,37 +1058,81 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     const overlay = document.getElementById('selection-overlay');
     const ids = Object.keys(pending);
-
-    if (ids.length === 0) {
-      overlay.style.display = 'none';
-      return;
-    }
+    if (ids.length === 0) { closePopup(); return; }
 
     const requestId = ids[0];
     const entry = pending[requestId];
+    const signature = requestId + '|' + entry.prompt + '|' + JSON.stringify(entry.options);
+    if (popup.signature === signature && overlay.classList.contains('open')) return;   // already showing it: leave it alone, so typing isn't wiped
 
+    popup.signature = signature;
     document.getElementById('selection-prompt').textContent = entry.prompt;
-    const optionsDiv = document.getElementById('selection-options');
-    optionsDiv.innerHTML = '';
-
-    entry.options.forEach(option => {
-      const btn = document.createElement('button');
-      btn.className = 'selection-option';
-      btn.textContent = option;
-      btn.onclick = () => answerSelection(requestId, option);
-      optionsDiv.appendChild(btn);
-    });
-
-    overlay.style.display = 'flex';
+    const container = document.getElementById('selection-options');
+    container.innerHTML = '';
+    if (entry.kind === 'search') buildSearch(container, requestId, entry.options);
+    else buildChoices(container, requestId, entry.options);
+    overlay.classList.add('open');
+    if (entry.kind === 'search') {
+      setTimeout(() => { const box = document.getElementById('sel-search'); if (box) box.focus(); }, 80);
+    }
   }
 
-  async function answerSelection(requestId, choice) {
-    await fetch('/api/selection-answer', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({request_id: requestId, choice: choice})
-    });
-    document.getElementById('selection-overlay').style.display = 'none';
+  // ---- Live panels: each one is created once and then updated in place, so only a new
+  // ---- panel animates, and a value that changes can flash. ----
+  const panelEls = new Map();
+
+  function createPanel(key, model, type) {
+    const el = document.createElement('div');
+    el.className = 'panel';
+    el.setAttribute('role', 'button');
+    el.tabIndex = 0;
+    el.innerHTML =
+      '<div class="panel-top">' +
+        '<div class="titles"><div class="port-label">' + esc(model) + '</div>' +
+        '<div class="measurement">' + esc(type.replace(/_/g, ' ')) + '</div></div>' +
+        '<div class="icon-tile">' + sensorIcon(model) + '</div>' +
+      '</div>' +
+      '<div class="value"><span class="num"></span><span class="unit"></span></div>' +
+      '<div class="range-note" hidden></div>' +
+      '<div class="status"><span class="pulse"></span><span class="status-text"></span></div>' +
+      '<div class="expand-hint"><svg class="chev" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg><span class="hint-text">tap for graph</span></div>' +
+      '<div class="chart-wrap"><div><canvas class="chart"></canvas></div></div>';
+
+    const entry = {
+      el, model, type, info: {},
+      value: el.querySelector('.value'),
+      num: el.querySelector('.num'),
+      unit: el.querySelector('.unit'),
+      note: el.querySelector('.range-note'),
+      statusText: el.querySelector('.status-text'),
+      hint: el.querySelector('.hint-text'),
+      canvas: el.querySelector('canvas.chart'),
+      hasValue: false,
+    };
+    const toggle = () => togglePanel(key);
+    el.addEventListener('click', toggle);
+    el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+    return entry;
+  }
+
+  function applyExpanded(entry, key) {
+    const open = expandedPanels.has(key);
+    entry.el.classList.toggle('expanded', open);
+    entry.el.setAttribute('aria-expanded', open ? 'true' : 'false');
+    entry.hint.textContent = open ? 'tap to hide graph' : 'tap for graph';
+    if (open) loadHistoryAndDraw(entry.model, entry.type, entry.canvas, entry.info.min, entry.info.max, entry.info.unit);
+  }
+
+  function togglePanel(key) {
+    const entry = panelEls.get(key);
+    if (!entry) return;
+    if (expandedPanels.has(key)) expandedPanels.delete(key); else expandedPanels.add(key);
+    applyExpanded(entry, key);
+  }
+
+  function formatValue(info) {
+    if (info.unit === 'bool') return [Number(info.value) === 1 ? 'Detected' : 'Not detected', ''];
+    return [String(info.value), UNIT_DISPLAY[info.unit] || info.unit || ''];
   }
 
   async function refresh() {
@@ -867,16 +1147,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const grid = document.getElementById('grid');
     const empty = document.getElementById('empty');
     const summary = document.getElementById('summary');
-    grid.innerHTML = '';
-
+    const seen = new Set();
     let panelCount = 0;
     let liveCount = 0;
 
     for (const [model, measurements] of Object.entries(data)) {
       for (const [type, info] of Object.entries(measurements)) {
-        panelCount++;
         const key = `${model}|${type}`;
-        const age = info.age;   // computed by the Pi, not the browser's clock
+        seen.add(key);
+        panelCount++;
+
+        let entry = panelEls.get(key);
+        if (!entry) {
+          entry = createPanel(key, model, type);
+          entry.el.style.animationDelay = Math.min(panelCount - 1, 8) * 60 + 'ms';
+          grid.appendChild(entry.el);
+          panelEls.set(key, entry);
+          if (expandedPanels.has(key)) applyExpanded(entry, key);
+        }
+        entry.info = {min: info.min, max: info.max, unit: info.unit};
+
+        const age = info.age;      // computed by the Pi, not the browser's clock
         const stale = age > STALE_AFTER_SECONDS;
         const isBoolean = info.unit === 'bool';
         const detected = isBoolean && Number(info.value) === 1;
@@ -884,41 +1175,43 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const outOfRange = !isBoolean && hasRange && (Number(info.value) < info.min || Number(info.value) > info.max);
         if (!stale) liveCount++;
 
-        let panelClass = 'panel';
-        if (stale) panelClass += ' stale';
-        else if (detected || outOfRange) panelClass += ' alert';
+        entry.el.classList.toggle('stale', stale);
+        entry.el.classList.toggle('alert', !stale && (detected || outOfRange));
 
-        const isExpanded = expandedPanels.has(key);
-        if (isExpanded) panelClass += ' expanded';
-
-        const displayValue = isBoolean
-          ? (detected ? 'Detected' : 'Not detected')
-          : `${info.value}${info.unit}`;
-
-        const panel = document.createElement('div');
-        panel.className = panelClass;
-        panel.innerHTML = `
-          <div class="port-label">${model}</div>
-          <div class="measurement">${type.replace(/_/g, ' ')}</div>
-          <div class="value">${displayValue}</div>
-          ${outOfRange ? `<div class="range-note">Outside expected range (${info.min}\\u2013${info.max}${info.unit})</div>` : ''}
-          <div class="status">${stale ? 'No recent data' : 'Live \\u00b7 updated ' + Math.round(age) + 's ago'}</div>
-          <div class="expand-hint">${isExpanded ? '\\u25b2 tap to hide graph' : '\\u25bc tap for graph'}</div>
-          ${isExpanded ? '<canvas class="chart"></canvas>' : ''}
-        `;
-
-        panel.addEventListener('click', () => {
-          if (expandedPanels.has(key)) expandedPanels.delete(key);
-          else expandedPanels.add(key);
-          refresh();
-        });
-
-        grid.appendChild(panel);
-
-        if (isExpanded) {
-          const canvas = panel.querySelector('canvas.chart');
-          loadHistoryAndDraw(model, type, canvas, info.min, info.max, info.unit);
+        const [numText, unitText] = formatValue(info);
+        if (entry.num.textContent !== numText) {
+          entry.num.textContent = numText;
+          if (entry.hasValue) {
+            entry.value.classList.remove('tick');
+            void entry.value.offsetWidth;          // restart the animation
+            entry.value.classList.add('tick');
+          }
         }
+        entry.hasValue = true;
+        if (entry.unit.textContent !== unitText) entry.unit.textContent = unitText;
+
+        if (outOfRange) {
+          entry.note.textContent = `Outside expected range (${info.min}\\u2013${info.max}${UNIT_DISPLAY[info.unit] || info.unit})`;
+          entry.note.hidden = false;
+        } else {
+          entry.note.hidden = true;
+        }
+
+        const statusText = stale ? 'No recent data' : 'Live \\u00b7 ' + Math.round(age) + 's ago';
+        if (entry.statusText.textContent !== statusText) entry.statusText.textContent = statusText;
+
+        if (expandedPanels.has(key)) {
+          loadHistoryAndDraw(model, type, entry.canvas, info.min, info.max, info.unit);
+        }
+      }
+    }
+
+    for (const [key, entry] of Array.from(panelEls.entries())) {
+      if (!seen.has(key)) {
+        panelEls.delete(key);
+        expandedPanels.delete(key);
+        entry.el.classList.add('leaving');
+        setTimeout(() => entry.el.remove(), 280);
       }
     }
 

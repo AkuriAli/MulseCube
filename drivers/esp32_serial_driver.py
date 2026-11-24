@@ -6,6 +6,15 @@ import serial
 SERIAL_PORT = "/dev/ttyUSB0"   # confirm actual path - run 'ls /dev/ttyUSB* /dev/ttyACM*' after plugging in
 BAUD_RATE = 115200
 
+# The ESP32 pins its sketch reads, in channel order (channel 0 first).
+# Must match ANALOG_PINS in esp32_analog_server.ino.
+ANALOG_PINS = [27, 34, 35]
+
+
+def channel_for_pin(pin):
+    """The channel number for an ESP32 analog pin, or None if the sketch doesn't read that pin."""
+    return ANALOG_PINS.index(pin) if pin in ANALOG_PINS else None
+
 STARTUP_WAIT = 2     # plugging in resets the ESP32 - give it time to reboot and start sending
 MAX_BUFFER = 4096    # bytes kept while looking for the newest reading (bounds memory)
 MAX_AGE = 5          # seconds - a reading older than this is not passed on as current
@@ -117,3 +126,14 @@ def read_channel(channel_index):
 
     _say_once(None)          # healthy: forget the last problem so a repeat is reported again
     return _latest_readings.get(f"ch{channel_index}")
+
+
+def status(channel_index):
+    """
+    Returns (voltage, reason) without touching the port. voltage is the latest reading for the
+    channel, or None if there is no current one - and reason then says why, in plain words.
+    """
+    if _last_good is not None and time.time() - _last_good <= MAX_AGE:
+        return _latest_readings.get(f"ch{channel_index}"), None
+    return None, (_last_message or "nothing has arrived from the ESP32 yet - is it plugged into "
+                                   "a USB port of the Pi, with the sensor sketch running on it?")
