@@ -266,7 +266,8 @@ class SensorMonitor:
         print(f"  GPIO{pin}: checking whether a DS18B20 is connected ...")
 
         def wait():
-            self.probe_results.put((pin, onewire_bus.wait_for_sensors(pin)))
+            limit = onewire_bus.WAIT_SECONDS if explicit else onewire_bus.AUTO_WAIT_SECONDS
+            self.probe_results.put((pin, onewire_bus.wait_for_sensors(pin, timeout=limit, poll=0.5)))
 
         threading.Thread(target=wait, daemon=True).start()
 

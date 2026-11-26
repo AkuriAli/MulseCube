@@ -7,7 +7,7 @@ import time
 
 import gpio_scanner
 import remote_selector
-from drivers import digital_output_driver, ds18b20_driver, i2c_bus_driver
+from drivers import digital_output_driver, ds18b20_driver, esp32_serial_driver, i2c_bus_driver
 from profile_registry import (
     find_by_family_code,
     get_i2c_profiles,
@@ -95,6 +95,8 @@ class SensorMonitor:
         sensor = self.sensors.get(key)
         model = sensor.profile.model if sensor and sensor.profile else "sensor"
         kind, where = key
+        if kind == "analog":
+            return f"{model} on ESP32 GPIO{where}"
         if kind == "manual":
             return f"{model} (analog reading only)"
         if kind == "gpio":
@@ -111,6 +113,8 @@ class SensorMonitor:
             return f"GPIO{where}"
         if kind == "i2c":
             return f"I2C {hex(where)}"
+        if kind == "analog":
+            return f"ESP32 GPIO{where}"
         return str(where)            # 1-Wire serial number, or the model name for a manual sensor
 
     def _check_status(self, key, sensor):
@@ -496,8 +500,10 @@ class SensorMonitor:
 
         free_pins = self._free_pins()
 
+        ports = self.ports if self.use_presence else None
+
         def ask():
-            self.manual_results.put(choose_manual_sensor(free_pins))
+            self.manual_results.put(choose_manual_sensor(free_pins, ports))
 
         self.manual_thread = threading.Thread(target=ask, daemon=True)
         self.manual_thread.start()
@@ -518,20 +524,32 @@ class SensorMonitor:
                 else:
                     self._start_probe(pin, explicit=True)
                 continue
+            if profile.works_without_pin:                   # analog-only (MQ-8): pin = the ESP32 pin
+                self._add_analog(profile, pin)
+                continue
             if pin is None:
-                key = ("manual", profile.model)
-                if key in self.sensors:
-                    print(f"  {profile.model} is already added - manual add ignored.")
-                    continue
-                sensor = build_gpio_sensor(profile, None)
-                if sensor is not None:
-                    self._add(key, sensor)
                 continue
             if ("gpio", pin) in self.sensors or pin in self.pending:
                 print(f"  GPIO{pin} is already in use - manual add ignored.")
                 continue
             self.skipped.discard(pin)
             self._connect_gpio_sensor(profile, pin)
+
+    def _add_analog(self, profile, esp32_pin):
+        """An analog-only sensor, identified by the ESP32 pin its analog wire is on."""
+        channel = esp32_serial_driver.channel_for_pin(esp32_pin)
+        key = ("analog", esp32_pin)
+        if channel is None:
+            print(f"  ESP32 GPIO{esp32_pin} isn't one of the pins the ESP32 sketch reads - manual add ignored.")
+            return
+        if key in self.sensors:
+            print(f"  {profile.model} is already added on ESP32 GPIO{esp32_pin} - manual add ignored.")
+            return
+        sensor = build_gpio_sensor(profile, None)
+        if sensor is None:
+            return
+        sensor.device_address = {"adc_channel": channel}
+        self._add(key, sensor)
 
     # ------------------------------------------------------ reading sensors --
 

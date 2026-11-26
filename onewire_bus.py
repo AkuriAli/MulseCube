@@ -17,7 +17,8 @@ import time
 from drivers import ds18b20_driver
 
 OVERLAY_NAME = "w1-gpio"        # the Pi 5 lists it as 'w1-gpio-pi5'; the pattern below allows both
-WAIT_SECONDS = 20               # how long to wait for a sensor to answer on a new bus
+WAIT_SECONDS = 20               # how long to wait when the person said it is a DS18B20
+AUTO_WAIT_SECONDS = 5           # automatic check before asking which sensor it is
 
 _buses = {}                     # pin -> name of its bus, e.g. 'w1_bus_master2'
 
